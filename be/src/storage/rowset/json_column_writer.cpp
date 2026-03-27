@@ -272,14 +272,20 @@ Status FlatJsonColumnWriter::finish() {
 
     RETURN_IF_ERROR(_json_writer->finish());
 
-    for (size_t i = 0; i < _flat_writers.size(); i++) {
-        RETURN_IF_ERROR(_flat_writers[i]->finish());
-        std::string sub_column_key = _column_name + "." + _flat_paths[i];
+    // Only finish flat writers if flattening succeeded.
+    // When _flat_column() fails after _init_flat_writers() has created writers,
+    // _flat_writers is non-empty but the writers have no data (never called append()),
+    // so calling finish() on them would cause SIGSEGV due to uninitialized _encoding_info.
+    if (_is_flat) {
+        for (size_t i = 0; i < _flat_writers.size(); i++) {
+            RETURN_IF_ERROR(_flat_writers[i]->finish());
+            std::string sub_column_key = _column_name + "." + _flat_paths[i];
 
-        // Record dict validity for each sub-column
-        if (_subcolumn_dict_valid[sub_column_key]) {
-            bool sub_dict_valid = _flat_writers[i]->is_global_dict_valid();
-            _subcolumn_dict_valid[sub_column_key] = sub_dict_valid;
+            // Record dict validity for each sub-column
+            if (_subcolumn_dict_valid[sub_column_key]) {
+                bool sub_dict_valid = _flat_writers[i]->is_global_dict_valid();
+                _subcolumn_dict_valid[sub_column_key] = sub_dict_valid;
+            }
         }
     }
 
