@@ -138,15 +138,21 @@ StatusOr<SeekRange> TabletRangeHelper::create_seek_range_from(const TabletRangeP
     DCHECK(!sort_key_idxes.empty());
     auto parse_bound_to_seek_tuple = [&](const TuplePB& tuple) -> StatusOr<SeekTuple> {
         const int n = tuple.values_size();
-        if (n != sort_key_idxes.size()) {
+        const int expected = static_cast<int>(sort_key_idxes.size());
+        if (n > expected) {
             return Status::Corruption(
                     fmt::format("Unexpected number of values in TabletRangePB bound value, expected: {}, actual: {}",
-                                sort_key_idxes.size(), n));
+                                expected, n));
+        }
+        if (n < expected) {
+            LOG(WARNING) << "TabletRangePB bound has fewer values than schema sort keys"
+                         << " (expected=" << expected << ", actual=" << n << "),"
+                         << " padding with per-type minimum values for schema-evolution compatibility";
         }
 
         Schema schema;
         std::vector<Datum> values;
-        values.reserve(n);
+        values.reserve(expected);
         for (int i = 0; i < n; i++) {
             const int idx = sort_key_idxes[i];
             schema.append_sort_key_idx(idx);
@@ -155,6 +161,20 @@ StatusOr<SeekRange> TabletRangeHelper::create_seek_range_from(const TabletRangeP
 
             Datum datum;
             RETURN_IF_ERROR(DatumVariant::from_proto(tuple.values(i), &datum, nullptr, nullptr, mem_pool));
+            values.emplace_back(std::move(datum));
+        }
+        // Pad missing columns with per-type minimum values.
+        // This handles schema evolution (e.g. ADD COLUMN added a new key column):
+        // the stored boundary was encoded with the old schema and lacks the new column.
+        // Padding with min is semantically correct for both inclusive lower bounds and
+        // exclusive upper bounds — the min value is the smallest possible, so it neither
+        // widens nor narrows the effective range.
+        for (int i = n; i < expected; i++) {
+            const int idx = sort_key_idxes[i];
+            schema.append_sort_key_idx(idx);
+            auto f = std::make_shared<Field>(ChunkHelper::convert_field(idx, tablet_schema->column(idx)));
+            schema.append(std::move(f));
+            ASSIGN_OR_RETURN(Datum datum, datum_from_type_min(tablet_schema->column(idx).type()));
             values.emplace_back(std::move(datum));
         }
         return SeekTuple(std::move(schema), std::move(values));
@@ -199,15 +219,21 @@ StatusOr<SstSeekRange> TabletRangeHelper::create_sst_seek_range_from(const Table
     }
 
     auto parse_bound_to_seek_string = [&](const TuplePB& tuple) -> StatusOr<std::string> {
-        DCHECK_EQ(tuple.values_size(), static_cast<int>(sort_key_idxes.size()));
-        if (tuple.values_size() != sort_key_idxes.size()) {
+        const int n = tuple.values_size();
+        const int expected = static_cast<int>(sort_key_idxes.size());
+        if (n > expected) {
             return Status::Corruption(
                     fmt::format("Unexpected number of values in TabletRangePB bound value, expected: {}, actual: {}",
-                                sort_key_idxes.size(), tuple.values_size()));
+                                expected, n));
+        }
+        if (n < expected) {
+            LOG(WARNING) << "TabletRangePB bound has fewer values than schema sort keys"
+                         << " (expected=" << expected << ", actual=" << n << "),"
+                         << " padding with per-type minimum values for schema-evolution compatibility";
         }
 
         auto chunk = std::make_unique<Chunk>();
-        for (int i = 0; i < tuple.values_size(); i++) {
+        for (int i = 0; i < n; i++) {
             const int idx = sort_key_idxes[i];
 
             Datum datum;
@@ -227,6 +253,17 @@ StatusOr<SstSeekRange> TabletRangeHelper::create_sst_seek_range_from(const Table
                 column->append_datum(datum);
                 chunk->append_column(std::move(column), (SlotId)idx);
             }
+        }
+        // Pad missing sort key columns with per-type minimum values (schema evolution).
+        for (int i = n; i < expected; i++) {
+            const int idx = sort_key_idxes[i];
+            const auto& col = tablet_schema->column(idx);
+            TypeDescriptor type_desc = TypeDescriptor::from_logical_type(col.type(), col.length(),
+                                                                          col.precision(), col.scale());
+            ASSIGN_OR_RETURN(Datum datum, datum_from_type_min(col.type()));
+            auto column = ColumnHelper::create_column(type_desc, false);
+            column->append_datum(datum);
+            chunk->append_column(std::move(column), (SlotId)idx);
         }
 
         std::vector<ColumnId> pk_columns(tablet_schema->num_key_columns());
